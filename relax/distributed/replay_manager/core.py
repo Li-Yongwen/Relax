@@ -471,8 +471,32 @@ class ReplayManager:
         if unknown:
             raise KeyError(f"Unsupported replay fields: {sorted(unknown)}")
         fields = {}
-        if samples[0].rollout_routed_experts is not None:
-            fields["rollout_routed_experts"] = [sample.rollout_routed_experts for sample in samples]
+        moe_required = FIELDS["moe"] in required_fields
+        if moe_required or samples[0].rollout_routed_experts is not None:
+            template = next(
+                (sample.rollout_routed_experts for sample in samples if sample.rollout_routed_experts is not None),
+                None,
+            )
+            if template is None:
+                if moe_required:
+                    raise RuntimeError(
+                        "rollout routing replay is enabled but no sample carries rollout_routed_experts; "
+                        "verify SGLang's enable_return_routed_experts and that the samples reached TQ."
+                    )
+                return fields
+            import numpy as np
+
+            # Keep the TQ column rectangular: a sample that produced no response
+            # (or was aborted before generation) gets one placeholder row. The
+            # replay controller fails strictly (row count mismatch) or pads in
+            # loose mode; an empty row would break the nested-tensor reshape.
+            width = int(np.prod(template.shape[1:])) if template.ndim > 1 else 1
+            fields["rollout_routed_experts"] = [
+                sample.rollout_routed_experts
+                if sample.rollout_routed_experts is not None
+                else np.zeros((1, width), dtype=template.dtype)
+                for sample in samples
+            ]
         return fields
 
     def handles(self, field: str) -> bool:

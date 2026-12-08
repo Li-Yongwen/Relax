@@ -133,13 +133,17 @@ def log_perf_data_raw(
         if f"perf/{name}" in log_dict:
             log_dict[f"perf/{name}_per_card"] = log_dict[f"perf/{name}"] / world_size
 
-    logger.info(f"perf {rollout_id}: {log_dict}")
-
     if extra_metrics:
         # Same call on purpose: with --use-metrics-service every tracking_utils.log is a synchronous
         # HTTP request on the training thread, so extra scalars must not add a request of their own.
         log_dict.update(extra_metrics)
 
+    logger.info(f"perf {rollout_id}: {log_dict}")
+
     step = compute_rollout_step(args, rollout_id)
     log_dict["rollout/step"] = step
     tracking_utils.log(args, log_dict, step_key="rollout/step")
+    # The metrics-service path only forwards buffered metrics to TensorBoard/W&B
+    # on report_step; without this flush the actor's perf scalars are logged
+    # after train()/rollout() have already reported the step and never surface.
+    tracking_utils.flush_metrics(args, step)

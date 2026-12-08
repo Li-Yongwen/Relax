@@ -8,6 +8,8 @@ local sequence shards, and SFT statistics are reduced over the CP group.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import types
@@ -309,18 +311,34 @@ def compute_rollout_log_probs(
     microbatches: Sequence[Sequence[int]],
     device: torch.device,
     temperature: float = 1.0,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
 ) -> list[torch.Tensor]:
     """Recompute response log-probs when rollout log-probs are not reused."""
     model.eval()
     tokens = rollout_data["tokens"]
     total_lengths = rollout_data["total_lengths"]
     response_lengths = rollout_data["response_lengths"]
+    _, _, ulysses_size = _ulysses_cp_context()
     log_probs: list[torch.Tensor | None] = [None] * len(tokens)
     # Retained eval graphs can exhaust HBM and hang the NPU at the next HCCL collective.
     with torch.no_grad():
         for microbatch in microbatches:
             input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
-            token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            if routing_replay is not None:
+                routing_replay.begin_padded(
+                    rollout_data,
+                    microbatch,
+                    input_ids.shape[1],
+                    device,
+                    rollout_id=rollout_id,
+                    cp_size=ulysses_size,
+                )
+            try:
+                token_log_probs = _forward_token_log_probs(model, input_ids, attention_mask, temperature=temperature)
+            finally:
+                if routing_replay is not None:
+                    routing_replay.clear()
             for row, sample_index in enumerate(microbatch):
                 log_probs[sample_index] = _slice_response_log_probs(
                     token_log_probs,
@@ -332,6 +350,223 @@ def compute_rollout_log_probs(
     return [lp for lp in log_probs if lp is not None]
 
 
+_CONSISTENCY_BUCKETS = (1, 4, 16, 64)
+_CONSISTENCY_BUCKET_NAMES = ("0", "1_3", "4_15", "16_63", "64p")
+
+
+def _empty_consistency_metrics() -> dict[str, float]:
+    """Uniform zero-valued key set for ranks with no supervised tokens.
+
+    The actor all-reduces one flat tensor built from this key set, so every
+    data-group rank must contribute the same keys even when its local
+    microbatch is empty.
+    """
+    metrics: dict[str, float] = {
+        "train_rollout_prob_count": 0.0,
+        "train_rollout_prob_abs_max": 0.0,
+        "train_rollout_logprob_abs_max": 0.0,
+        "train_rollout_prob_abs_p99": 0.0,
+        "train_rollout_logprob_abs_p99": 0.0,
+    }
+    for prefix in ("prob", "logprob"):
+        for suffix in ("sum_x", "sum_y", "sum_xy", "sum_x2", "sum_y2"):
+            metrics[f"train_rollout_{prefix}_{suffix}"] = 0.0
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        metrics[f"train_rollout_bucket_count_{name}"] = 0.0
+        metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+        metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+    return metrics
+
+
+def _masked_cat(values: Sequence[torch.Tensor], masks: Sequence[torch.Tensor]) -> torch.Tensor | None:
+    """Concatenate the valid entries of per-sample tensors."""
+    parts: list[torch.Tensor] = []
+    for value, mask in zip(values, masks, strict=True):
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            parts.append(value.reshape(-1)[flat_mask])
+    if not parts:
+        return None
+    return torch.cat(parts)
+
+
+def _pearson_from_sums(
+    n: float,
+    sx: float,
+    sy: float,
+    sxy: float,
+    sx2: float,
+    sy2: float,
+    *,
+    minimum_n: float = 2.0,
+) -> float:
+    # Step-level sums are scaled by the data-group denominator, so their n is a
+    # scaled count rather than an integer; Pearson is invariant under that
+    # uniform scaling. The caller passes minimum_n=0 there and relies on the
+    # variance denominator, while a per-microbatch n=1 stays undefined.
+    if n < minimum_n:
+        return float("nan")
+    numerator = n * sxy - sx * sy
+    variance_x = n * sx2 - sx * sx
+    variance_y = n * sy2 - sy * sy
+    denominator = math.sqrt(max(variance_x, 0.0) * max(variance_y, 0.0))
+    if denominator <= 0.0:
+        return float("nan")
+    return numerator / denominator
+
+
+def _consistency_micro_metrics(
+    train_side: Sequence[torch.Tensor],
+    rollout_side: Sequence[torch.Tensor],
+    masks: Sequence[torch.Tensor],
+    *,
+    microbatch: Sequence[int],
+    rollout_id: int | None,
+) -> dict[str, float]:
+    """Raw sums for step-level Pearson/bucket stats plus a per-microbatch log.
+
+    Sums and counts share the caller's metric_scale, so mean and Pearson
+    ratios are unchanged. Max/p99 keys are reduced with MAX by the caller;
+    per-microbatch p99/max are logged for the first few rollouts so a
+    long-response run exposes where the error accumulates.
+    """
+    if not train_side or not rollout_side or len(train_side) != len(masks) or len(rollout_side) != len(masks):
+        return _empty_consistency_metrics()
+    train_logprobs = _masked_cat(train_side, masks)
+    rollout_logprobs = _masked_cat(rollout_side, masks)
+    if train_logprobs is None or rollout_logprobs is None or train_logprobs.numel() == 0:
+        return _empty_consistency_metrics()
+    device = train_logprobs.device
+    train_logprobs = train_logprobs.float()
+    rollout_logprobs = rollout_logprobs.float()
+    train_probs = train_logprobs.exp()
+    rollout_probs = rollout_logprobs.exp()
+
+    positions = []
+    for mask in masks:
+        flat_mask = mask.reshape(-1).to(dtype=torch.bool)
+        if flat_mask.any():
+            positions.append(torch.arange(flat_mask.numel(), device=device)[flat_mask])
+    position = torch.cat(positions) if positions else torch.empty(0, dtype=torch.long, device=device)
+
+    n = float(train_probs.numel())
+    prob_sx = float(train_probs.sum())
+    prob_sy = float(rollout_probs.sum())
+    prob_sxy = float((train_probs * rollout_probs).sum())
+    prob_sx2 = float((train_probs * train_probs).sum())
+    prob_sy2 = float((rollout_probs * rollout_probs).sum())
+    lp_sx = float(train_logprobs.sum())
+    lp_sy = float(rollout_logprobs.sum())
+    lp_sxy = float((train_logprobs * rollout_logprobs).sum())
+    lp_sx2 = float((train_logprobs * train_logprobs).sum())
+    lp_sy2 = float((rollout_logprobs * rollout_logprobs).sum())
+    prob_abs = (train_probs - rollout_probs).abs()
+    lp_abs = (train_logprobs - rollout_logprobs).abs()
+
+    metrics = {
+        "train_rollout_prob_count": n,
+        "train_rollout_prob_sum_x": prob_sx,
+        "train_rollout_prob_sum_y": prob_sy,
+        "train_rollout_prob_sum_xy": prob_sxy,
+        "train_rollout_prob_sum_x2": prob_sx2,
+        "train_rollout_prob_sum_y2": prob_sy2,
+        "train_rollout_logprob_sum_x": lp_sx,
+        "train_rollout_logprob_sum_y": lp_sy,
+        "train_rollout_logprob_sum_xy": lp_sxy,
+        "train_rollout_logprob_sum_x2": lp_sx2,
+        "train_rollout_logprob_sum_y2": lp_sy2,
+        "train_rollout_prob_abs_max": float(prob_abs.max()),
+        "train_rollout_logprob_abs_max": float(lp_abs.max()),
+        "train_rollout_prob_abs_p99": float(torch.quantile(prob_abs.cpu(), 0.99)),
+        "train_rollout_logprob_abs_p99": float(torch.quantile(lp_abs.cpu(), 0.99)),
+    }
+
+    bucket_ids = torch.bucketize(position, torch.tensor(_CONSISTENCY_BUCKETS, device=device))
+    bucket_summary: dict[str, dict[str, float]] = {}
+    for index, name in enumerate(_CONSISTENCY_BUCKET_NAMES):
+        selected = bucket_ids == index
+        count = int(selected.sum())
+        metrics[f"train_rollout_bucket_count_{name}"] = float(count)
+        if count:
+            prob_selected = prob_abs[selected]
+            lp_selected = lp_abs[selected]
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = float(prob_selected.sum())
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = float(lp_selected.sum())
+            bucket_summary[name] = {
+                "count": count,
+                "prob_abs_mean": float(prob_selected.mean()),
+                "prob_abs_max": float(prob_selected.max()),
+                "logprob_abs_mean": float(lp_selected.mean()),
+                "logprob_abs_max": float(lp_selected.max()),
+            }
+        else:
+            metrics[f"train_rollout_prob_abs_sum_{name}"] = 0.0
+            metrics[f"train_rollout_logprob_abs_sum_{name}"] = 0.0
+
+    if rollout_id is None or int(rollout_id) < 3:
+        summary = {
+            "rollout": None if rollout_id is None else int(rollout_id),
+            "mb": [int(index) for index in microbatch],
+            "n": int(n),
+            "train_logprob_mean": lp_sx / n,
+            "rollout_logprob_mean": lp_sy / n,
+            "train_prob_mean": prob_sx / n,
+            "rollout_prob_mean": prob_sy / n,
+            "prob_pearson": _pearson_from_sums(n, prob_sx, prob_sy, prob_sxy, prob_sx2, prob_sy2),
+            "prob_abs_max": metrics["train_rollout_prob_abs_max"],
+            "prob_abs_p99": metrics["train_rollout_prob_abs_p99"],
+            "logprob_pearson": _pearson_from_sums(n, lp_sx, lp_sy, lp_sxy, lp_sx2, lp_sy2),
+            "logprob_abs_max": metrics["train_rollout_logprob_abs_max"],
+            "logprob_abs_p99": metrics["train_rollout_logprob_abs_p99"],
+            "buckets": bucket_summary,
+        }
+        logger.info("[fsdp_turbo] consistency %s", json.dumps(summary, sort_keys=True))
+    return metrics
+
+
+def finalize_consistency_metrics(metrics: dict[str, float]) -> None:
+    """Convert accumulated raw sums into step-level ratios in place.
+
+    Called after the data-group all-reduce. The raw sums and counts are removed
+    so the step log keeps only interpretable values.
+    """
+    count = metrics.pop("train_rollout_prob_count", None)
+    if count is None:
+        return
+    n = float(count)
+    keys = {
+        "prob": (
+            "train_rollout_prob_sum_x",
+            "train_rollout_prob_sum_y",
+            "train_rollout_prob_sum_xy",
+            "train_rollout_prob_sum_x2",
+            "train_rollout_prob_sum_y2",
+        ),
+        "logprob": (
+            "train_rollout_logprob_sum_x",
+            "train_rollout_logprob_sum_y",
+            "train_rollout_logprob_sum_xy",
+            "train_rollout_logprob_sum_x2",
+            "train_rollout_logprob_sum_y2",
+        ),
+    }
+    for label, names in keys.items():
+        values = [metrics.pop(name, None) for name in names]
+        if any(value is None for value in values):
+            continue
+        metrics[f"train_rollout_{label}_pearson"] = _pearson_from_sums(n, *values, minimum_n=0.0)
+    for name in _CONSISTENCY_BUCKET_NAMES:
+        bucket_count = metrics.pop(f"train_rollout_bucket_count_{name}", None)
+        prob_sum = metrics.pop(f"train_rollout_prob_abs_sum_{name}", None)
+        lp_sum = metrics.pop(f"train_rollout_logprob_abs_sum_{name}", None)
+        if bucket_count is None or bucket_count <= 0.0:
+            continue
+        if prob_sum is not None:
+            metrics[f"train_rollout_prob_abs_diff_{name}"] = prob_sum / bucket_count
+        if lp_sum is not None:
+            metrics[f"train_rollout_logprob_abs_diff_{name}"] = lp_sum / bucket_count
+
+
 def grpo_microbatch_loss(
     model: torch.nn.Module,
     args,
@@ -341,6 +576,8 @@ def grpo_microbatch_loss(
     *,
     step_sample_count: float | None = None,
     step_token_count: float | None = None,
+    routing_replay: Any | None = None,
+    rollout_id: int | None = None,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Compute GRPO clipped-surrogate loss for one microbatch.
 
@@ -355,11 +592,31 @@ def grpo_microbatch_loss(
     advantages = rollout_data["advantages"]
     old_log_probs = rollout_data["rollout_log_probs" if args.use_rollout_logprobs else "log_probs"]
 
+    if routing_replay is not None:
+        # Drop any payload left by a previous microbatch; the forward below
+        # installs the current one. The actor clears it again after backward.
+        routing_replay.clear()
+
     input_ids, attention_mask = _pad_batch([tokens[i] for i in microbatch], device)
+    if routing_replay is not None:
+        _, _, ulysses_size = _ulysses_cp_context()
+        routing_replay.begin_padded(
+            rollout_data,
+            microbatch,
+            input_ids.shape[1],
+            device,
+            rollout_id=rollout_id,
+            cp_size=ulysses_size,
+        )
     token_log_probs = _forward_token_log_probs(
         model, input_ids, attention_mask, temperature=float(getattr(args, "rollout_temperature", 1.0))
     )
 
+    train_side_log_probs = rollout_data.get("log_probs")
+    rollout_log_probs = rollout_data.get("rollout_log_probs")
+    train_side: list[torch.Tensor] = []
+    rollout_side: list[torch.Tensor] = []
+    consistency_masks: list[torch.Tensor] = []
     ratio_clipped_frac = 0.0
     pg_losses: list[torch.Tensor] = []
     sampled_nlls: list[torch.Tensor] = []
@@ -370,6 +627,22 @@ def grpo_microbatch_loss(
         old_logp = old_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype)
         adv = advantages[sample_index].to(device=new_logp.device, dtype=torch.float32)
         mask = loss_masks[sample_index].to(device=new_logp.device, dtype=torch.float32)
+
+        if train_side_log_probs is not None:
+            train_side.append(train_side_log_probs[sample_index].to(device=new_logp.device, dtype=new_logp.dtype))
+        else:
+            # --use-rollout-logprobs without the mismatch recompute: the fresh
+            # training forward is the train-side reference.
+            train_side.append(new_logp.detach())
+        if rollout_log_probs is not None:
+            rollout_row = rollout_log_probs[sample_index]
+            if rollout_row.numel() != response_length:
+                raise ValueError(
+                    f"rollout_log_probs[{sample_index}] has {rollout_row.numel()} entries "
+                    f"but the response has {response_length} tokens"
+                )
+            rollout_side.append(rollout_row.to(device=new_logp.device, dtype=new_logp.dtype))
+        consistency_masks.append(mask)
 
         clip_eps = float(getattr(args, "eps_clip", 0.2))
         high = getattr(args, "eps_clip_high", None)
@@ -417,6 +690,17 @@ def grpo_microbatch_loss(
         "ratio_clipped_frac": ratio_clipped_frac,
         "sampled_nll": float(torch.stack(sampled_nlls).mean().item()),
     }
+    if getattr(args, "get_mismatch_metrics", False):
+        with torch.no_grad():
+            metrics.update(
+                _consistency_micro_metrics(
+                    train_side,
+                    rollout_side,
+                    consistency_masks,
+                    microbatch=microbatch,
+                    rollout_id=rollout_id,
+                )
+            )
     return loss, metrics
 
 
