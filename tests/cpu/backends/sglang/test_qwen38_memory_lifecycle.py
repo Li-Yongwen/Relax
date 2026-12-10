@@ -210,3 +210,26 @@ def test_qwen38_resume_retry_rebuilds_communication_domains(resume_lifecycle):
     assert second.success is True
     assert resume_lifecycle.backend.resume_calls == 2
     assert resume_lifecycle.updater.offload_tags == set()
+
+
+@pytest.mark.parametrize("local_failure", [False, True])
+def test_qwen38_restore_failure_blocks_collective_rebuild(resume_lifecycle, local_failure):
+    state = resume_lifecycle
+    decisions = []
+
+    def agree(decision):
+        decisions.append(decision)
+        return True if len(decisions) == 1 else False
+
+    state.backend.agree = agree
+    if local_failure:
+
+        def fail_restore(tag):
+            raise RuntimeError("injected KV restore OOM")
+
+        state.updater.memory_saver_adapter.resume = fail_restore
+    result = state.updater.resume_memory_occupation(state.request_type(tags=["kv_cache"]))
+    assert not result.success
+    assert decisions == [True, not local_failure]
+    assert state.backend.resume_calls == 0
+    assert "comm" in state.updater.offload_tags
