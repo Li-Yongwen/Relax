@@ -167,8 +167,12 @@ def resume_lifecycle():
     try:
         from sglang.srt.managers.io_struct import ResumeMemoryOccupationReqInput
         from sglang.srt.managers.scheduler_components.weight_updater import SchedulerWeightUpdaterManager
-    except ImportError as error:
+    except (ImportError, RuntimeError) as error:
         pytest.skip(f"Cannot import the patched SGLang manager: {error}")
+    manager_file = getattr(sys.modules[SchedulerWeightUpdaterManager.__module__], "__file__", None)
+    checkout_python = (Path(source) / "python").resolve()
+    if manager_file is None or checkout_python not in Path(manager_file).resolve().parents:
+        pytest.fail(f"SGLang came from {manager_file}, not from the configured checkout {checkout_python}")
 
     events = []
     backend = _FakeCommBackend()
